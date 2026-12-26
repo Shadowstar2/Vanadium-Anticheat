@@ -3,16 +3,19 @@ package dev.vanadium.chromoly
 import dev.chromoly.ChromolyPlugin
 import dev.chromoly.compute.RayHit
 import dev.chromoly.compute.RayInput
-import dev.chromoly.compute.RaycastService
 import dev.chromoly.protocol.ProtocolConstants
 import dev.chromoly.protocol.ProtocolLayouts
 import java.lang.foreign.MemorySegment
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Logger
 
 /**
- * Production [ChromolyBridge] wrapping Chromoly's `RaycastService.submitEntityBatch`.
+ * Production [ChromolyBridge] wrapping Chromoly's non-blocking async APIs:
+ * - `RaycastService.submitEntityBatchAsync(...)`
+ * - `RaycastService.drainCompletions(maxFrames)`
+ * - `ChromolyRuntime.ringStats()` / `residentMemoryStats()` / `epochTracker`
  *
  * Chromoly's Shadow JAR relocates Kotlin stdlib to `dev.chromoly.shaded.kotlin.*`, so
  * the entity-writer lambda implements `dev.chromoly.shaded.kotlin.jvm.functions.Function2`
@@ -25,6 +28,8 @@ class ChromolyAdapter(
 ) : ChromolyBridge {
     val submittedToChromoly = AtomicLong(0L)
     val fallbackCount = AtomicLong(0L)
+    val backpressureCount = AtomicLong(0L)
+    val staleEpochDrops = AtomicLong(0L)
 
     override fun isReady(): Boolean {
         val plugin = chromolyProvider() ?: return false
@@ -35,57 +40,131 @@ class ChromolyAdapter(
     override fun backendName(): String =
         if (isReady()) "Chromoly (Rust/Rayon)" else "Offline"
 
-    override fun submitAttackProbe(request: AttackProbeRequest): CompletableFuture<AttackProbeResult> {
-        val service = chromolyProvider()?.raycastService
-        if (service == null || !isReady()) {
-            return handleFallbackOrFail(request, IllegalStateException("Chromoly RaycastService is not ready"))
+    override fun currentEpoch(): Long =
+        chromolyProvider()?.runtime?.epochTracker?.current() ?: 0L
+
+    override fun submitAttackProbeAsync(request: AttackProbeRequest): SubmitOutcome {
+        val plugin = chromolyProvider()
+        val rt = plugin?.runtime
+        val service = plugin?.raycastService
+        if (rt == null || service == null || rt.isShuttingDown()) {
+            return handleOffline(request, "Chromoly RaycastService is not ready")
         }
 
         val entityCount = 1 + request.occluders.size
         val maxRays = service.maxRaysPerEntityBatch(entityCount)
         if (maxRays < 2) {
-            return handleFallbackOrFail(
-                request,
-                IllegalStateException("Chromoly slab partition too small for $entityCount AABBs"),
-            )
+            backpressureCount.incrementAndGet()
+            return SubmitOutcome.Deferred("Chromoly slab partition too small for $entityCount AABBs")
         }
 
-        val rays = buildRays(request)
-        val writer = EntityAabbWriter(request.targetExpandedBox, request.occluders)
+        // Snapshot epoch_gen and ClientProfile for the async round-trip.
+        val epoch = rt.epochTracker.current()
+        val stampedRequest = request.copy(epochGen = epoch)
+        val rays = buildRays(stampedRequest)
+        val writer = EntityAabbWriter(stampedRequest.targetExpandedBox, stampedRequest.occluders)
 
-        return try {
-            val future = service.submitEntityBatch(rays, entityCount, writer)
-            submittedToChromoly.incrementAndGet()
-            future.handle { hits, error ->
-                if (error != null || hits == null || hits.size < 2) {
-                    if (allowFallbackProvider()) {
-                        fallbackCount.incrementAndGet()
-                        FallbackRaycastEngine.evaluateProbe(request)
-                    } else {
-                        throw (error ?: IllegalStateException("Incomplete Chromoly raycast response"))
-                    }
-                } else {
-                    decodeAttackResult(request, hits)
-                }
-            }
+        val rawFuture = try {
+            service.submitEntityBatchAsync(rays, entityCount, writer)
         } catch (t: Throwable) {
-            handleFallbackOrFail(request, t)
+            val msg = t.message ?: t::class.simpleName ?: "submit error"
+            return if (isBackpressureError(msg)) {
+                backpressureCount.incrementAndGet()
+                SubmitOutcome.Deferred(msg)
+            } else {
+                SubmitOutcome.Rejected(msg)
+            }
         }
+
+        // ChromolyRuntime returns a synchronously failed CompletableFuture on full ring /
+        // exhausted slab / inactive runtime—classify immediately without blocking or throwing.
+        if (rawFuture.isCompletedExceptionally) {
+            val reason = extractFailureMessage(rawFuture)
+            return if (rawFuture.isCancelled) {
+                staleEpochDrops.incrementAndGet()
+                SubmitOutcome.Rejected("Cancelled due to epoch change")
+            } else if (isBackpressureError(reason)) {
+                backpressureCount.incrementAndGet()
+                SubmitOutcome.Deferred(reason)
+            } else {
+                SubmitOutcome.Rejected(reason)
+            }
+        }
+
+        submittedToChromoly.incrementAndGet()
+        val mapped = CompletableFuture<AttackProbeResult>()
+        rawFuture.whenComplete { hits, error ->
+            if (error != null) {
+                val cause = error.cause ?: error
+                if (rawFuture.isCancelled || cause is CancellationException) {
+                    staleEpochDrops.incrementAndGet()
+                    mapped.cancel(false)
+                } else {
+                    val msg = cause.message ?: cause::class.simpleName ?: "async worker error"
+                    if (isBackpressureError(msg)) {
+                        backpressureCount.incrementAndGet()
+                    }
+                    mapped.completeExceptionally(cause)
+                }
+                return@whenComplete
+            }
+
+            if (hits == null || hits.size < 2) {
+                mapped.completeExceptionally(IllegalStateException("Incomplete Chromoly raycast response"))
+                return@whenComplete
+            }
+
+            // Re-check epoch validity on completion before exposing the verdict.
+            val currentRt = chromolyProvider()?.runtime
+            if (currentRt == null || !currentRt.epochTracker.isCurrent(epoch)) {
+                staleEpochDrops.incrementAndGet()
+                mapped.cancel(false)
+                return@whenComplete
+            }
+
+            mapped.complete(decodeAttackResult(stampedRequest, hits))
+        }
+        return SubmitOutcome.Accepted(mapped)
     }
 
-    override fun drainCompletions(): Int =
-        chromolyProvider()?.raycastService?.drainCompletions() ?: 0
+    override fun drainCompletions(maxFrames: Int): Int =
+        chromolyProvider()?.raycastService?.drainCompletions(maxFrames) ?: 0
 
-    private fun handleFallbackOrFail(
-        request: AttackProbeRequest,
-        cause: Throwable,
-    ): CompletableFuture<AttackProbeResult> {
+    override fun telemetry(): BridgeTelemetry? {
+        val rt = chromolyProvider()?.runtime ?: return null
+        val ring = rt.ringStats()
+        val resident = rt.residentMemoryStats()
+        return BridgeTelemetry(
+            cmdUsed = ring.cmdUsed,
+            cmdCapacity = ring.cmdCapacity,
+            cmdUtilizationPct = ring.cmdUtilizationPct,
+            cmdPeakPct = ring.cmdPeakPct,
+            cplUsed = ring.cplUsed,
+            cplCapacity = ring.cplCapacity,
+            cplUtilizationPct = ring.cplUtilizationPct,
+            cplPeakPct = ring.cplPeakPct,
+            chromolyFullRingDrops = ring.fullRingDrops,
+            chromolyStaleFrames = rt.droppedStaleFrames(),
+            residentUsedBytes = resident.usedBytes,
+            residentPeakBytes = resident.peakBytes,
+            residentCapBytes = resident.capBytes,
+            residentRejectedAllocs = resident.rejectedAllocs,
+            currentEpoch = rt.epochTracker.current(),
+            localBackpressureEvents = backpressureCount.get(),
+            localStaleDrops = staleEpochDrops.get(),
+            fallbackCount = fallbackCount.get(),
+        )
+    }
+
+    private fun handleOffline(request: AttackProbeRequest, reason: String): SubmitOutcome {
         return if (allowFallbackProvider()) {
             fallbackCount.incrementAndGet()
-            logger.fine("Using Kotlin raycast fallback (${cause.message})")
-            CompletableFuture.completedFuture(FallbackRaycastEngine.evaluateProbe(request))
+            logger.fine("Using Kotlin raycast fallback ($reason)")
+            SubmitOutcome.Accepted(
+                CompletableFuture.completedFuture(FallbackRaycastEngine.evaluateProbe(request)),
+            )
         } else {
-            CompletableFuture.failedFuture(cause)
+            SubmitOutcome.Rejected(reason)
         }
     }
 
@@ -120,6 +199,27 @@ class ChromolyAdapter(
     companion object {
         const val RAY_ID_LOOK: Int = 0
         const val RAY_ID_CENTER: Int = 1
+
+        /** Classifies Chromoly backpressure / capacity errors without blocking. */
+        fun isBackpressureError(message: String): Boolean {
+            val lower = message.lowercase()
+            return lower.contains("ring is full") ||
+                lower.contains("slab exhausted") ||
+                lower.contains("batch too large") ||
+                lower.contains("resident rust memory cap") ||
+                lower.contains("resident limit")
+        }
+
+        private fun extractFailureMessage(future: CompletableFuture<*>): String {
+            var msg = "rejected"
+            future.whenComplete { _, err ->
+                val cause = err?.cause ?: err
+                if (cause != null) {
+                    msg = cause.message ?: cause::class.simpleName ?: msg
+                }
+            }
+            return msg
+        }
 
         /** Builds the paired look + center [RayInput] list with ClientProfile bits in `mask`. */
         fun buildRays(request: AttackProbeRequest): List<RayInput> {
@@ -174,7 +274,7 @@ class ChromolyAdapter(
             segment.set(leByte, offset + activeOffset + 3L, 0.toByte())
         }
 
-        /** Converts a Chromoly `RayHit` pair into a Vanadium [AttackProbeResult]. */
+        /** Converts a Chromoly `RayHit` pair into a Vanadium [AttackProbeResult], preserving epoch and profile. */
         fun decodeAttackResult(request: AttackProbeRequest, hits: List<RayHit>): AttackProbeResult {
             val look = hits.firstOrNull { it.rayId == RAY_ID_LOOK } ?: hits[0]
             val center = hits.firstOrNull { it.rayId == RAY_ID_CENTER } ?: hits[1]
@@ -183,6 +283,8 @@ class ChromolyAdapter(
                 lookRayHit = look.toProbeRayHit(),
                 centerRayHit = center.toProbeRayHit(),
                 usedFallback = false,
+                epochGen = request.epochGen,
+                profile = request.profile,
             )
         }
 

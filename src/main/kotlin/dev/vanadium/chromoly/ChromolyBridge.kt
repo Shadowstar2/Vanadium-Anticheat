@@ -79,6 +79,10 @@ data class AttackProbeRequest(
     val profile: ClientProfile,
     val isCreative: Boolean,
     val tick: Long,
+    /** Chromoly `epoch_gen` captured when queued/submitted (0 if Chromoly is offline). */
+    val epochGen: Long = 0L,
+    /** Number of times this request has been deferred due to ring/slab backpressure. */
+    val deferCount: Int = 0,
 ) {
     /** Exact closest-point distance from attacker eye to unexpanded target bounding box. */
     fun rawEyeToBoxDistance(): Double = targetRawBox.distanceToPoint(eyeX, eyeY, eyeZ)
@@ -119,16 +123,65 @@ data class ProbeRayHit(
  * Paired raycast outcome for a single [AttackProbeRequest]:
  * - [lookRayHit]: attacker's eye along their exact look direction.
  * - [centerRayHit]: attacker's eye aimed at the target AABB center (for wall occlusion cross-check).
+ * - [epochGen]: Chromoly `epoch_gen` associated with the submitted frame.
+ * - [profile]: attacker [ClientProfile] preserved across the async round-trip.
  */
 data class AttackProbeResult(
     val request: AttackProbeRequest,
     val lookRayHit: ProbeRayHit,
     val centerRayHit: ProbeRayHit,
     val usedFallback: Boolean,
+    val epochGen: Long = request.epochGen,
+    val profile: ClientProfile = request.profile,
 )
 
 /**
- * Abstraction over Chromoly's batched off-heap raycast service.
+ * Non-blocking outcome of submitting an [AttackProbeRequest] to Chromoly.
+ */
+sealed interface SubmitOutcome {
+    /** Request accepted into Chromoly's async ring (or completed via offline fallback). */
+    data class Accepted(val future: CompletableFuture<AttackProbeResult>) : SubmitOutcome
+
+    /** Temporary backpressure (command ring full, payload slab exhausted, or resident cap hit). */
+    data class Deferred(val reason: String) : SubmitOutcome
+
+    /** Request rejected without retry (runtime shutting down, inactive, or malformed). */
+    data class Rejected(val reason: String) : SubmitOutcome
+}
+
+/**
+ * Snapshot of Chromoly ring utilization, auto-scaled resident memory, and stale/drop counters.
+ */
+data class BridgeTelemetry(
+    val cmdUsed: Long,
+    val cmdCapacity: Int,
+    val cmdUtilizationPct: Double,
+    val cmdPeakPct: Double,
+    val cplUsed: Long,
+    val cplCapacity: Int,
+    val cplUtilizationPct: Double,
+    val cplPeakPct: Double,
+    val chromolyFullRingDrops: Long,
+    val chromolyStaleFrames: Long,
+    val residentUsedBytes: Long,
+    val residentPeakBytes: Long,
+    val residentCapBytes: Long,
+    val residentRejectedAllocs: Long,
+    val currentEpoch: Long,
+    val localBackpressureEvents: Long,
+    val localStaleDrops: Long,
+    val fallbackCount: Long,
+) {
+    val isUnderPressure: Boolean
+        get() = cmdUtilizationPct >= 80.0 ||
+            cplUtilizationPct >= 80.0 ||
+            chromolyFullRingDrops > 0L ||
+            residentRejectedAllocs > 0L ||
+            localBackpressureEvents > 0L
+}
+
+/**
+ * Abstraction over Chromoly's non-blocking async off-heap raycast service.
  * Allows combat checks and unit tests to run cleanly without live FFM memory.
  */
 interface ChromolyBridge {
@@ -138,14 +191,18 @@ interface ChromolyBridge {
     /** Human-readable backend status shown in `/vanadium status`. */
     fun backendName(): String
 
-    /**
-     * Submits a single [AttackProbeRequest] (look ray + center ray against target AABB
-     * plus solid block occluders) and completes with [AttackProbeResult].
-     *
-     * Must be invoked from Paper's main tick thread.
-     */
-    fun submitAttackProbe(request: AttackProbeRequest): CompletableFuture<AttackProbeResult>
+    /** Returns Chromoly's active `epoch_gen` (0 if unavailable). */
+    fun currentEpoch(): Long = 0L
 
-    /** Optionally drains ready completions on the current tick. */
-    fun drainCompletions(): Int = 0
+    /**
+     * Submits a single [AttackProbeRequest] non-blockingly on Paper's main tick thread.
+     * Never blocks, sleeps, or throws on ring backpressure.
+     */
+    fun submitAttackProbeAsync(request: AttackProbeRequest): SubmitOutcome
+
+    /** Drains up to [maxFrames] ready verdicts non-blockingly on the current tick. */
+    fun drainCompletions(maxFrames: Int = Int.MAX_VALUE): Int = 0
+
+    /** Returns live bridge ring/resident/backpressure telemetry when available. */
+    fun telemetry(): BridgeTelemetry? = null
 }
