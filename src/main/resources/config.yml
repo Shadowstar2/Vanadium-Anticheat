@@ -1,0 +1,136 @@
+# Vanadium Anticheat v1.0.0 Configuration
+# Hot-reloadable via `/vanadium reload`.
+
+alerts:
+  # MiniMessage prefix used across alerts and command output.
+  prefix: "<dark_gray>[</dark_gray><gradient:#38bdf8:#818cf8><b>Vanadium</b></gradient><dark_gray>]</dark_gray>"
+  # MiniMessage alert format. Placeholders:
+  # {prefix}, {player}, {check}, {category}, {vl}, {max_vl}, {buffer}, {detail}, {profile}
+  format: "{prefix} <white>{player}</white> <dark_gray>failed</dark_gray> <aqua>{check}</aqua> <dark_gray>(</dark_gray><yellow>{vl}/{max_vl}</yellow><dark_gray>)</dark_gray> <gray>{detail}</gray> <dark_gray>[{profile}]</dark_gray>"
+  # Also log alerts to the server console.
+  log-to-console: true
+  # Minimum milliseconds between repeated alerts for the same player+check.
+  cooldown-ms: 250
+
+punishments:
+  # Provider selection: "auto" (uses LiteBans if installed, else console), "litebans", or "console".
+  provider: "auto"
+  # Global switch for executing punishment commands when VL thresholds are reached.
+  # Keep false for alert-only monitoring on initial rollout.
+  enabled: true
+
+chromoly:
+  # Maximum pending combat raycast attacks batched per server tick.
+  max-attacks-per-tick: 128
+  # Padding (blocks) around solid block collision boxes used for WallHit occlusion checks.
+  occluder-search-margin: 0.5
+  # Maximum solid block collision AABBs sent alongside each attack raycast.
+  max-occluders-per-attack: 64
+  # Fall back to the pure-Kotlin slab raycaster if Chromoly's ring/slab is temporarily full.
+  allow-kotlin-fallback: true
+
+# ClientProfile awareness (Eaglercraft & legacy protocol versions).
+client-profiles:
+  # Substrings matched (case-insensitive) against the player's client brand channel.
+  eagler-brand-tokens:
+    - "eaglercraft"
+    - "eagler"
+  # Automatically set CLIENT_LEGACY_1_8 / CLIENT_LEGACY_1_12 when ViaVersion is present.
+  detect-via-version: true
+  # Extra buffer multipliers applied only to flagged clients.
+  multipliers:
+    eagler:
+      combat-buffer: 1.25
+      movement-buffer: 1.60
+      hitbox-expand: 0.12
+      reach-tolerance: 0.15
+    legacy-1-8:
+      combat-buffer: 1.15
+      movement-buffer: 1.50
+      hitbox-expand: 0.10
+      reach-tolerance: 0.10
+    legacy-1-12:
+      combat-buffer: 1.10
+      movement-buffer: 1.35
+      hitbox-expand: 0.05
+      reach-tolerance: 0.05
+  # Explicit per-player overrides by UUID or case-insensitive username.
+  # Valid flags: CLIENT_EAGLER, CLIENT_LEGACY_1_8, CLIENT_LEGACY_1_12
+  overrides: {}
+  # Example:
+  # overrides:
+  #   "00000000-0000-0000-0000-000000000000":
+  #     - CLIENT_EAGLER
+  #     - CLIENT_LEGACY_1_8
+  #   "LegacyPlayer":
+  #     - CLIENT_LEGACY_1_12
+
+# Per-check configuration.
+# Every check defaults to alert-only (empty `punishments` map).
+# Add VL threshold keys under `punishments` to enable automated ladders:
+#   punishments:
+#     10:
+#       - "kick {player} [Vanadium] Unfair advantage ({check})"
+#     20:
+#       - "ban {player} 1d [Vanadium] Cheating ({check})"
+checks:
+  reach:
+    enabled: true
+    max-vl: 20
+    # Buffer absorbs minor ping/interpolation spikes before incrementing VL.
+    buffer-threshold: 3.0
+    buffer-increment: 1.0
+    buffer-decay: 0.35
+    # Timed VL decay.
+    vl-decay-interval-seconds: 30
+    vl-decay-amount: 1
+    # Extra reach margin (blocks) added on top of live PLAYER_ENTITY_INTERACTION_RANGE.
+    base-tolerance: 0.25
+    # Additional reach margin per 100ms of ping (capped at ping-tolerance-cap).
+    ping-tolerance-per-100ms: 0.12
+    ping-tolerance-cap: 0.45
+    punishments: {}
+
+  hitbox:
+    enabled: true
+    max-vl: 20
+    buffer-threshold: 4.0
+    buffer-increment: 1.0
+    buffer-decay: 0.45
+    vl-decay-interval-seconds: 30
+    vl-decay-amount: 1
+    # Base expansion (blocks) applied to target AABBs before look-ray intersection.
+    base-expand: 0.18
+    # Additional expansion per 100ms of ping (capped at ping-expand-cap).
+    ping-expand-per-100ms: 0.08
+    ping-expand-cap: 0.30
+    punishments: {}
+
+  wallhit:
+    enabled: true
+    max-vl: 15
+    buffer-threshold: 2.0
+    buffer-increment: 1.0
+    buffer-decay: 0.30
+    vl-decay-interval-seconds: 45
+    vl-decay-amount: 1
+    # Minimum penetration distance (blocks) behind a solid occluder before flagging.
+    min-occlusion-margin: 0.15
+    punishments: {}
+
+  badpackets:
+    enabled: true
+    max-vl: 10
+    buffer-threshold: 1.0
+    buffer-increment: 1.0
+    buffer-decay: 0.25
+    vl-decay-interval-seconds: 60
+    vl-decay-amount: 1
+    # Maximum allowed single-tick horizontal/vertical position delta before flagging (excluding teleports/elytra/knockback).
+    max-horizontal-delta: 12.0
+    max-vertical-delta: 10.0
+    # Maximum allowed absolute pitch (slightly above 90.0 handles floating-point rounding).
+    max-abs-pitch: 90.05
+    # Cancel the offending movement event when a malformed packet delta is detected.
+    cancel-on-flag: false
+    punishments: {}

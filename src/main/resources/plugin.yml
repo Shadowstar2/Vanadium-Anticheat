@@ -1,0 +1,30 @@
+name: Vanadium
+version: '${version}'
+main: dev.vanadium.VanadiumPlugin
+api-version: "1.21"
+description: Chromoly-powered modular anticheat for Paper 1.21+ with Eaglercraft client awareness
+authors:
+  - Shadowstar2
+depend:
+  - Chromoly
+softdepend:
+  - LiteBans
+commands:
+  vanadium:
+    description: Manage Vanadium Anticheat checks, alerts, client profiles, and config.
+    aliases: [va, vdm]
+    usage: /vanadium [status|alerts|profile|check|reload]
+    permission: vanadium.alerts
+permissions:
+  vanadium.*:
+    description: Grants access to all Vanadium Anticheat permissions.
+    default: op
+    children:
+      vanadium.alerts: true
+      vanadium.admin: true
+  vanadium.alerts:
+    description: Allows receiving anticheat violation alerts and toggling personal alerts.
+    default: op
+  vanadium.admin:
+    description: Allows administering Vanadium checks, client profiles, status, and config reloads.
+    default: op
