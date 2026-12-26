@@ -112,8 +112,34 @@ class VanadiumCommand(
 
         sender.sendMessage(mm.deserialize("${cfg.alerts.prefix} <gray>Status (v$version)</gray>"))
         sender.sendMessage(
-            mm.deserialize("  <gray>Bridge:</gray> <$bridgeColor>${chromolyBridge.backendName()}</$bridgeColor> <dark_gray>·</dark_gray> <gray>Batches:</gray> <white>${checkRunner.batchesDispatched.get()}</white> <dark_gray>·</dark_gray> <gray>Pending:</gray> <white>${checkRunner.pendingAttackCount()}</white>"),
+            mm.deserialize(
+                "  <gray>Bridge:</gray> <$bridgeColor>${chromolyBridge.backendName()}</$bridgeColor>" +
+                    " <dark_gray>·</dark_gray> <gray>Batches:</gray> <white>${checkRunner.batchesDispatched.get()}</white>" +
+                    " <dark_gray>·</dark_gray> <gray>Pending:</gray> <white>${checkRunner.pendingAttackCount()}</white>" +
+                    " <dark_gray>·</dark_gray> <gray>Deferred:</gray> <white>${checkRunner.backpressureDefers.get()}</white>" +
+                    " <dark_gray>·</dark_gray> <gray>Dropped:</gray> <white>${checkRunner.backpressureDrops.get()}</white>",
+            ),
         )
+        chromolyBridge.telemetry()?.let { tel ->
+            val ringColor = if (tel.isUnderPressure) "yellow" else "green"
+            val usedMb = tel.residentUsedBytes / (1024.0 * 1024.0)
+            val capMb = tel.residentCapBytes / (1024.0 * 1024.0)
+            sender.sendMessage(
+                mm.deserialize(
+                    "  <gray>Rings:</gray> <$ringColor>cmd ${tel.cmdUsed}/${tel.cmdCapacity} (${"%.1f".format(tel.cmdUtilizationPct)}%, pk ${"%.1f".format(tel.cmdPeakPct)}%)</$ringColor>" +
+                        " <dark_gray>·</dark_gray> <gray>cpl</gray> <white>${tel.cplUsed}/${tel.cplCapacity}</white> <gray>(${"%.1f".format(tel.cplUtilizationPct)}%)</gray>" +
+                        " <dark_gray>·</dark_gray> <gray>drops:</gray> <white>${tel.chromolyFullRingDrops + tel.localBackpressureEvents}</white>",
+                ),
+            )
+            sender.sendMessage(
+                mm.deserialize(
+                    "  <gray>Resident:</gray> <white>${"%.2f".format(usedMb)}/${"%.0f".format(capMb)} MB</white>" +
+                        " <dark_gray>(</dark_gray><gray>rej:</gray> <white>${tel.residentRejectedAllocs}</white><dark_gray>)</dark_gray>" +
+                        " <dark_gray>·</dark_gray> <gray>epoch:</gray> <white>${tel.currentEpoch}</white>" +
+                        " <dark_gray>·</dark_gray> <gray>stale:</gray> <white>${tel.chromolyStaleFrames + checkRunner.staleVerdictDrops.get()}</white>",
+                ),
+            )
+        }
         sender.sendMessage(
             mm.deserialize("  <gray>Punishments:</gray> $punishMode <dark_gray>(</dark_gray><white>${provider.name}</white><dark_gray>)</dark_gray> <dark_gray>·</dark_gray> <gray>Flags:</gray> <white>${violationPipeline.totalFlags()}</white>"),
         )
