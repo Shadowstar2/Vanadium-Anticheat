@@ -4,8 +4,8 @@ import dev.vanadium.check.movement.MovementCheck
 import dev.vanadium.check.movement.MovementCheckResult
 import dev.vanadium.check.movement.MovementFrame
 import dev.vanadium.chromoly.AttackProbeRequest
-import dev.vanadium.chromoly.AttackProbeResult
 import dev.vanadium.chromoly.ChromolyBridge
+import dev.vanadium.chromoly.SubmitOutcome
 import dev.vanadium.config.CheckSettings
 import dev.vanadium.config.ClientProfileConfig
 import dev.vanadium.config.PunishmentsConfig
@@ -34,8 +34,8 @@ class MovementHookExtensionTest {
         val noopBridge = object : ChromolyBridge {
             override fun isReady(): Boolean = false
             override fun backendName(): String = "Test"
-            override fun submitAttackProbe(request: AttackProbeRequest): CompletableFuture<AttackProbeResult> =
-                CompletableFuture.failedFuture(UnsupportedOperationException("unused"))
+            override fun submitAttackProbeAsync(request: AttackProbeRequest): SubmitOutcome =
+                SubmitOutcome.Rejected("unused")
         }
 
         val runner = CheckRunner(
